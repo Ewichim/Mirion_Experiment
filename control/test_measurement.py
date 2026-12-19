@@ -52,7 +52,7 @@ class Measurements(unittest.TestCase):
                 self.assertEqual(float(sample["b_mm"]), 300+i)
                 self.assertTrue(row["start_utc"] <= sample["rx_utc"] <= row["end_utc"])
         self.assertEqual([line.split()[0] for line in self.board.written],
-                         ["HA","HB","A","B","A","A","B","A","A"])
+                         ["MAL","MBL","A","B","A","A","B","A","A"])
         self.assertAlmostEqual(self.board.pos["A"], job.cfg.model["park"], delta=.045)
 
     def test_interrupt(self):

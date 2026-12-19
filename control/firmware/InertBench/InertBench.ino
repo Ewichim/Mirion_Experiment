@@ -1,4 +1,6 @@
 // Mega 2560, FastAccelStepper 2.0.2. One operation at a time.
+// BENCH6: M<axis>[L|H] measures between slow latches, ending at the requested end.
+// Q<axis> re-latches the closer switch from within 20 mm after measurement.
 // BENCH5 adds one experiment command, run entirely on the board so its timing
 // does not depend on the serial link:
 //   P<axis> <dwell mm> <park mm> <peak mm/s> <accel mm/s^2> <hold ms>
@@ -21,14 +23,18 @@ long pos[2]={0,0}, target, remaining;
 bool known[2]={false,false}, ready=false;
 byte axis;
 enum Mode { IDLE, MOVE_TO, SEEK, RELEASE, CLEARANCE, RELATCH, BACKOFF, RECOVER,
-            NUDGE, RAMP, MEASURE, RETREAT, PROFILE };
+            NUDGE, RAMP, CROSSING, PROFILE };
 // Ceilings for the P command. The 1-10 s AmBe and Cs-137 profiles need
 // up to 889 mm/s peak and 2000 mm/s^2. The host enforces the same values.
 const float maxProfileSpeed=1000, maxProfileAccel=2000;
 long parkStep, dwellStep;
 unsigned long holdMs, phaseAt;
 byte stage; // PROFILE: 0 out, 1 dwell, 2 return
-bool checkSpan=false;
+const long spanTolerance=22, slowZone=1372; // ~1 mm tolerance, 60 mm slow approach
+long measured[2]={0,0};
+enum Reference { LOW_ONLY, FIRST_END, SECOND_END, NEAREST };
+Reference referenceMode=LOW_ONLY;
+bool towardHigh=false;
 Mode mode=IDLE;
 int direction;
 unsigned long lastPing, nextStep, started, queued;
@@ -42,7 +48,7 @@ bool discard=false;
 bool low(byte i){ return digitalRead(lowPin[i]); }
 bool high(byte i){ return digitalRead(highPin[i]); }
 void report(){
-  Serial.print(F("BENCH5 "));
+  Serial.print(F("BENCH6 "));
   Serial.print(millis());
   Serial.print(mode==IDLE ? F(" IDLE") : F(" BUSY"));
   for(byte i=0;i<2;i++){
@@ -53,7 +59,7 @@ void report(){
   Serial.println();
 }
 void fault(const __FlashStringHelper *why){
-  if(mode==RAMP || mode==PROFILE) motor[axis]->forceStopAndNewPosition(0);
+  if(mode==RAMP || mode==CROSSING || mode==PROFILE) motor[axis]->forceStopAndNewPosition(0);
   if(mode!=IDLE) known[axis]=false;
   mode=IDLE;
   Serial.print(F("FAULT ")); Serial.println(why);
@@ -66,6 +72,7 @@ void finish(){
 }
 void beginOp(byte i, Mode m){
   axis=i; mode=m;
+  if(m!=SEEK) referenceMode=LOW_ONLY;
   started=lastPing=millis(); nextStep=micros();
   remaining=travel[i]+margin;
   if(m!=MOVE_TO && m!=RAMP && m!=PROFILE) known[i]=false;
@@ -131,7 +138,7 @@ void handle(){
   }
   if(!ready || mode!=IDLE || pending){ Serial.println(F("ERR unavailable")); return; }
   bool jog=line[0]=='J';
-  byte idx=(jog || line[0]=='H' || line[0]=='R' || line[0]=='C' || line[0]=='M' || line[0]=='U' || line[0]=='P')?1:0;
+  byte idx=(jog || line[0]=='Q' || line[0]=='H' || line[0]=='R' || line[0]=='C' || line[0]=='M' || line[0]=='U' || line[0]=='P')?1:0;
   if(!line[0] || (line[idx]!='A' && line[idx]!='B')){Serial.println(F("ERR axis"));return;}
   byte i=line[idx]=='B';
   if(motor[i]->isRunning()){Serial.println(F("ERR busy"));return;}
@@ -139,9 +146,22 @@ void handle(){
   if(low(1-i)||high(1-i)|| (low(i)&&high(i))){fault(F("LIMIT"));return;}
   if(line[0]=='R' && !line[2] && (low(i)||high(i))){beginOp(i,RECOVER); return;}
   if(low(i)||high(i)){known[i]=false; fault(F("LIMIT"));return;}
-  if((line[0]=='H' || line[0]=='M') && !line[2]){
-    checkSpan=line[0]=='M';
+  if((line[0]=='H' && !line[2]) || (line[0]=='M' &&
+     (!line[2] || ((line[2]=='H'||line[2]=='L') && !line[3])))){
+    referenceMode=line[0]=='M'?FIRST_END:LOW_ONLY;
+    towardHigh=referenceMode==FIRST_END && line[2]=='L';
+    if(referenceMode==FIRST_END) measured[i]=0;
     beginOp(i,SEEK);return;
+  }
+  if(line[0]=='Q' && !line[2]){
+    if(!known[i] || !measured[i]){Serial.println(F("ERR measure first"));return;}
+    towardHigh=pos[i]*2>measured[i];
+    long distance=towardHigh?measured[i]-pos[i]:pos[i];
+    if(distance<0 || distance>459){Serial.println(F("ERR approach first"));return;}
+    referenceMode=NEAREST;
+    beginOp(i,SEEK);
+    remaining=distance+spanTolerance+1;
+    return;
   }
   if(line[0]=='U' && (line[2]=='+' || line[2]=='-') && !line[3] && !known[i]){
     direction=line[2]=='+'?1:-1;
@@ -200,12 +220,14 @@ void service(){
   if(millis()-lastPing>1500 || millis()-started>260000UL){fault(F("TIMEOUT"));return;}
   bool lo=low(i), hi=high(i);
   if((lo&&hi)||low(1-i)||high(1-i)){fault(F("LIMIT"));return;}
-  if(mode==RAMP){
+  if(mode==RAMP || mode==CROSSING){
     if(lo||hi){fault(F("LIMIT"));return;}
     pos[i]=motor[i]->getCurrentPosition();
     if(!motor[i]->isRunning()){
       if(pos[i]!=target){fault(F("RAMP incomplete"));return;}
-      finish();
+      if(mode==CROSSING){
+        mode=SEEK; remaining=slowZone+spanTolerance+1; nextStep=micros();
+      } else finish();
     }
     return;
   }
@@ -231,50 +253,68 @@ void service(){
   if(mode==NUDGE){
     if(lo||hi){fault(F("LIMIT"));return;}
     if(millis()-lastHold>200){fault(F("HOLD expired"));return;}
-  } else if(mode==MEASURE || mode==RETREAT){
-    if(lo){fault(F("LOW"));return;}
-    if(mode==MEASURE && hi){
-      Serial.print(F("SPAN ")); Serial.print(i?'B':'A'); Serial.print(' '); Serial.println(pos[i]);
-      if(abs(pos[i]-travel[i])>22){fault(F("SPAN mismatch"));return;}
-      mode=RETREAT;
-      usableEnd[i]=min(pos[i],travel[i]);
-      target=usableEnd[i]-margin;
-      remaining=margin+23;
-    }
-    if(mode==RETREAT && pos[i]<=target){
-      if(hi){fault(F("STUCK"));return;}
-      known[i]=true;finish();return;
-    }
-    direction=mode==MEASURE?1:-1;
   } else if(mode==RECOVER){
     if(direction>0?hi:lo){fault(F("OPPOSITE"));return;}
     if(!lo&&!hi){finish();return;}
+  } else if(mode==MOVE_TO){
+    if(lo||hi){fault(F("LIMIT"));return;}
+    if(pos[i]==target){finish();return;}
+    direction=target>pos[i]?1:-1;
   } else {
-    if(hi){fault(F("HIGH"));return;}
-    if(mode==SEEK && lo){mode=RELEASE; remaining=2*margin;nextStep=micros()+30000;return;}
-    if(mode==RELEASE && !lo){mode=CLEARANCE;remaining=23;}
+    bool hit=towardHigh?hi:lo;
+    if(towardHigh?lo:hi){fault(F("OPPOSITE"));return;}
+    // Check both contacts before resetting coordinates. A broken/open switch
+    // well before the expected endpoint must never become a new reference.
+    if((mode==SEEK || mode==RELATCH) && hit &&
+       (referenceMode==SECOND_END || referenceMode==NEAREST)){
+      long endStep=referenceMode==SECOND_END?travel[i]:measured[i];
+      if(abs(pos[i]-(towardHigh?endStep:0))>spanTolerance){
+        fault(F("SPAN mismatch"));return;
+      }
+    }
+    if(mode==SEEK && hit){
+      mode=RELEASE; remaining=2*margin;nextStep=micros()+30000;return;
+    }
+    if(mode==RELEASE && !hit){mode=CLEARANCE;remaining=23;}
     if(mode==CLEARANCE){
-      if(lo){fault(F("UNSTABLE"));return;}
+      if(hit){fault(F("UNSTABLE"));return;}
       if(remaining==0){mode=RELATCH;remaining=2*margin;nextStep=micros()+30000;return;}
     }
-    if(mode==RELATCH && lo){pos[i]=0;mode=BACKOFF;remaining=margin;}
-    if(mode==BACKOFF && pos[i]>=margin){
-      if(lo){fault(F("STUCK"));return;}
-      if(checkSpan){
-        mode=MEASURE;remaining=travel[i]-pos[i]+23;
-        started=millis();return;
+    if(mode==RELATCH && hit){
+      if(referenceMode==SECOND_END){
+        long span=towardHigh?pos[i]:travel[i]-pos[i];
+        measured[i]=span;
+        usableEnd[i]=min(span,travel[i]);
+      }
+      pos[i]=towardHigh?(referenceMode==FIRST_END?travel[i]:measured[i]):0;
+      target=towardHigh?usableEnd[i]-margin:margin;
+      // First HIGH reference uses nominal coordinates until LOW is measured.
+      if(towardHigh && referenceMode==FIRST_END) target=travel[i]-margin;
+      mode=BACKOFF;remaining=margin+spanTolerance;
+    }
+    if(mode==BACKOFF && pos[i]==target){
+      if(hit){fault(F("STUCK"));return;}
+      if(referenceMode==FIRST_END){
+        referenceMode=SECOND_END; towardHigh=!towardHigh;
+        target=towardHigh?travel[i]-slowZone:slowZone;
+        mode=CROSSING;
+        FastAccelStepper *m=motor[i];
+        m->setCurrentPosition(pos[i]);
+        if(m->setSpeedInHz(lround(200*ppm)) || m->setAcceleration(lround(500*ppm)) ||
+           m->moveTo(target)!=MOVE_OK) fault(F("CROSSING rejected"));
+        return;
+      }
+      if(referenceMode==SECOND_END){
+        Serial.print(F("SPAN ")); Serial.print(i?'B':'A'); Serial.print(' '); Serial.println(measured[i]);
       }
       known[i]=true;finish();return;
     }
-    if(mode==MOVE_TO){
-      if(lo){fault(F("LOW"));return;}
-      if(pos[i]==target){finish();return;}
-      direction=target>pos[i]?1:-1;
-    } else direction=(mode==SEEK || mode==RELATCH)?-1:1;
+    bool approaching=mode==SEEK || mode==RELATCH;
+    direction=(approaching==towardHigh)?1:-1;
   }
   if(remaining--<=0){fault(F("TRAVEL"));return;}
   stepper_command_s cmd={};
-  cmd.ticks=(mode==SEEK || mode==MEASURE) ? 12000 : 32000;
+  cmd.ticks=(mode==SEEK) ? 12000 : 32000;
   cmd.steps=1; cmd.count_up=direction>0;
   AqeResultCode rc=motor[i]->addQueueEntry(&cmd,true);
   // A pause does not count as a step. Retry the identical single pulse.
@@ -282,8 +322,8 @@ void service(){
     rc=motor[i]->addQueueEntry(&cmd,true);
   if(rc!=AQE_OK){ready=false;fault(F("QUEUE reset required"));return;}
   queued=millis();pending=true;
-  if(mode==MOVE_TO || mode==BACKOFF || mode==MEASURE || mode==RETREAT) pos[i]+=direction;
-  unsigned long spacing = (mode==SEEK || mode==MEASURE) ? (i?4375UL:1250UL) : 10000UL;
+  if(mode==MOVE_TO || mode==BACKOFF || referenceMode==SECOND_END || referenceMode==NEAREST) pos[i]+=direction;
+  unsigned long spacing = (mode==SEEK) ? (i?4375UL:1250UL) : 10000UL;
   if(mode==NUDGE) spacing=i?4375UL:2500UL;
   if(mode==MOVE_TO) spacing=moveDelay;
   nextStep=micros()+spacing;

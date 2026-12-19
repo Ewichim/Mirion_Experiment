@@ -1,4 +1,4 @@
-"""Live procedure against a simulated BENCH5 board and Mirion backend."""
+"""Live procedure against a simulated BENCH6 board and Mirion backend."""
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import csv
@@ -24,8 +24,8 @@ from telemetry import utc
 
 
 class FakeBoard:
-    """BENCH5 protocol model, advanced whenever the driver reads."""
-    def __init__(self, *args, version="5", fault_on=None, **kwargs):
+    """BENCH6 protocol model, advanced whenever the driver reads."""
+    def __init__(self, *args, version="6", fault_on=None, **kwargs):
         self.boot = monotonic()
         self.version, self.fault_on = version, fault_on
         self.out, self.inbox = bytearray(), bytearray()
@@ -81,6 +81,16 @@ class FakeBoard:
             self.pos = {"A": None, "B": self.pos["B"]}
             self.emit("FAULT LIMIT")
             return self.status()
+        if re.fullmatch(r"M[AB][LH]|Q[AB]", line):
+            axis = line[1]
+            steps = getattr(self, "steps", {"A":20466, "B":21447})[axis]
+            if line.startswith("M"):
+                if steps:
+                    self.emit(f"SPAN {axis} {steps}")
+                high = line.endswith("H")
+            else:
+                high = self.pos[axis] > steps*70/3200
+            return self.start(line, [(now+.05, self.place(axis, (steps-115 if high else 115)*70/1600))])
         if line in ("HA", "HB"):
             return self.start(line, [(now+.05, self.place(line[1], 5.031))])
         move = re.fullmatch(r"([AB]) (\S+) (\S+)", line)
@@ -194,7 +204,7 @@ class Live(unittest.TestCase):
             status = job.execute()
             self.assertEqual(status, "Complete", (job.folder/"events.jsonl").read_text(encoding="utf8"))
             written = boards[0].written
-            self.assertEqual(written[:4], ["HA", "HB", "B 300.000 10", "A 420.000 50"])
+            self.assertEqual(written[:4], ["MAL", "MBL", "B 300.000 10", "A 420.000 50"])
             profiles_sent = [w for w in written if w.startswith("PA")]
             self.assertEqual(len(profiles_sent), 4)
             self.assertEqual(profiles_sent[0], "PA 400.000 420.000 143 2000 100")
@@ -266,10 +276,10 @@ class Live(unittest.TestCase):
             job.cfg = replace(job.cfg, rehome_a=True)
             self.assertEqual(job.execute(), "Complete")
             commands = boards[0].written
-            self.assertEqual(commands[5:9], ["B 301.000 10", "A 20.000 50", "HA", "A 420.000 50"])
+            self.assertEqual(commands[5:9], ["B 301.000 10", "A 20.000 50", "QA", "A 420.000 50"])
             self.assertTrue(commands[9].startswith("PA "))
-            self.assertEqual(commands.count("HA"), 2)
-            self.assertEqual(commands.count("HB"), 1)
+            self.assertEqual(commands.count("QA"), 1)
+            self.assertEqual(commands.count("MBL"), 1)
             self.assertEqual(self.rows(job.folder/"plan.csv")[1]["rehome_a_before"], "B position change")
             first, second = self.rows(job.folder/"summary.csv")
             self.assertLess(first["end_rx"], second["baseline_rx"])
@@ -305,14 +315,14 @@ class Live(unittest.TestCase):
 
     def test_fault(self):
         with TemporaryDirectory() as root:
-            job, boards, api = self.session(root, fault_on="HB")
+            job, boards, api = self.session(root, fault_on="MBL")
             status = job.execute()
             self.assertIn("FAULT LIMIT", status)
             self.assertFalse([w for w in boards[0].written if w.startswith("P")])
 
     def test_old_firmware(self):
         with TemporaryDirectory() as root:
-            job, boards, api = self.session(root, version="4")
+            job, boards, api = self.session(root, version="5")
             self.assertIn("Upload firmware", job.execute())
             self.assertEqual(api.calls, ["start", "stop"])
 
@@ -396,6 +406,37 @@ class Reduce(unittest.TestCase):
 
 
 class Driver(unittest.TestCase):
+    def test_high_ends(self):
+        with TemporaryDirectory() as root:
+            board = FakeBoard()
+            board.steps = {"A":20460, "B":21440}
+            rails = Rails("COM9", Path(root)/"rails.log", factory=lambda *a, **k: board)
+            rails.open()
+            try:
+                for axis, first in (("A", 813), ("B", 930)):
+                    rails.calibrate(axis, first)
+                    rails.move(axis, first, 50)
+                    self.assertEqual(rails.rehome(axis, 50), "HIGH")
+                    rails.verify(axis, (board.steps[axis]-115)*70/1600)
+                self.assertEqual(board.written, ["MAH", "A 813.000 50", "A 875.125 50", "QA",
+                                                 "MBH", "B 930.000 50", "QB"])
+            finally:
+                rails.close()
+
+    def test_bad_span(self):
+        with TemporaryDirectory() as root:
+            board = FakeBoard()
+            rails = Rails("COM9", Path(root)/"rails.log", factory=lambda *a, **k: board)
+            rails.open()
+            try:
+                for steps in (None, 20443):
+                    board.steps = {"A":steps}
+                    with self.assertRaisesRegex(RailError, "span"):
+                        rails.calibrate("A", 100)
+                    self.assertFalse(rails.spans)
+            finally:
+                rails.close()
+
     def test_link_loss(self):
         with TemporaryDirectory() as root:
             board = FakeBoard()

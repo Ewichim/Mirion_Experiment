@@ -9,9 +9,9 @@ from PySide6.QtWidgets import (QCheckBox, QDoubleSpinBox, QHBoxLayout, QSpinBox,
 from preview import coordinate
 from profiles import B_RUN_SPEED, LIMIT, bounded, envelope, shuttle_period
 
-EXTENDED = ("4","5")  # hold-to-move, span measurement, ramps above 17 mm/s
+EXTENDED = ("4","5","6")  # hold-to-move, span measurement, ramps above 17 mm/s
 SPEEDS = ("3",*EXTENDED)  # per-command speeds
-STATUS = re.compile(r"BENCH([1-5]) (\d+) (IDLE|BUSY) (\?|\d+\.\d+) ([01]{2}) (\?|\d+\.\d+) ([01]{2})")
+STATUS = re.compile(r"BENCH([1-6]) (\d+) (IDLE|BUSY) (\?|\d+\.\d+) ([01]{2}) (\?|\d+\.\d+) ([01]{2})")
 
 
 class Bench(QWidget):
@@ -458,7 +458,7 @@ class Bench(QWidget):
                     self.idle = state=="IDLE"
                     if self.idle and self.sequence is None:
                         self.show_range()
-                    hint = " · upload BENCH5 for extended controls" if version not in EXTENDED else ""
+                    hint = " · upload BENCH6 for extended controls" if version not in EXTENDED else ""
                     self.status.setText(f"{state}    A {a} mm  [{la}]     B {b} mm  [{lb}]     Board {stamp} ms"+hint)
                     self.update_controls()
             if len(self.buffer)>2048:

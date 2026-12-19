@@ -1,4 +1,4 @@
-"""Thread-safe BENCH5 serial driver for unattended sequences. No Qt.
+"""Thread-safe BENCH6 serial driver for unattended sequences. No Qt.
 
 A background thread owns the port: it pings every 0.35 s (the board faults any
 operation after 1.5 s without a ping), records every line with host UTC, and
@@ -14,6 +14,21 @@ from time import perf_counter
 import serial
 
 from telemetry import utc
+
+TRAVEL_STEPS = {"A": 20466, "B": 21447}
+STEP_MM = 70/1600
+BACKOFF = 115*STEP_MM
+HOME_APPROACH_MM = 20
+
+
+def nearest(axis, position, span=None):
+    return "HIGH" if 2*position > (span or TRAVEL_STEPS[axis]*STEP_MM) else "LOW"
+
+
+def home_position(axis, side, span=None):
+    nominal = TRAVEL_STEPS[axis]*STEP_MM
+    return min(span or nominal, nominal)-BACKOFF if side == "HIGH" else BACKOFF
+
 
 STATUS = re.compile(r"BENCH(\d) (\d+) (IDLE|BUSY) (\?|-?\d+\.\d+) ([01]{2}) (\?|-?\d+\.\d+) ([01]{2})")
 MARK = re.compile(r"T (OUT|DWELL|RETURN|PARK) (\d+)")
@@ -47,6 +62,7 @@ class Rails:
         self.error = None
         self.closing = False
         self.aborted = False
+        self.spans = {}
         self.clock = deque()
         self.reset()
 
@@ -54,6 +70,7 @@ class Rails:
         self.done_at = None
         self.fault = None
         self.marks = {}
+        self.span_report = None
 
     # ---- link -------------------------------------------------------------
     def open(self, timeout=6):
@@ -74,9 +91,9 @@ class Rails:
         if self.error or not self.status:
             self.close()
             raise RailError(self.error or "No status from the rail controller")
-        if self.status["version"] != "5":
+        if self.status["version"] != "6":
             self.close()
-            raise RailError(f"Found BENCH{self.status['version']}. Upload firmware/InertBench (BENCH5)")
+            raise RailError(f"Found BENCH{self.status['version']}. Upload firmware/InertBench (BENCH6)")
 
     def close(self):
         self.closing = True
@@ -156,6 +173,8 @@ class Rails:
                 self.last_status = now
                 self.statuses += 1
                 self.sync(now, int(board))
+            elif text.startswith("SPAN "):
+                self.span_report = re.fullmatch(r"SPAN ([AB]) (\d{1,6})", text)
             elif text == "DONE":
                 self.done_at = self.statuses
             elif text.startswith(("FAULT", "ERR")):
@@ -221,6 +240,31 @@ class Rails:
         if actual is None or abs(actual-target) > TOLERANCE:
             raise RailError(f"{axis} reports {actual} mm, expected {target:.3f} mm")
         return actual
+
+    def calibrate(self, axis, first):
+        side = nearest(axis, first)
+        self.spans.pop(axis, None)
+        self.command("M"+axis+side[0], 265)
+        report = self.span_report
+        if not report or report[1] != axis or abs(int(report[2])-TRAVEL_STEPS[axis]) > 22:
+            raise RailError(axis+" missing or invalid switch span")
+        span = int(report[2])*STEP_MM
+        self.verify(axis, home_position(axis, side, span))
+        self.spans[axis] = span
+        return span
+
+    def rehome(self, axis, speed):
+        position = self.snapshot()[axis]
+        span = self.spans.get(axis)
+        if position is None or not span:
+            raise RailError(axis+" needs a measured span and known position")
+        side = nearest(axis, position, span)
+        approach = span-HOME_APPROACH_MM if side == "HIGH" else HOME_APPROACH_MM
+        if min(position, span-position) > HOME_APPROACH_MM:
+            self.move(axis, approach, speed)
+        self.command("Q"+axis, 15)
+        self.verify(axis, home_position(axis, side, span))
+        return side
 
     def home(self, axis):
         self.command("H"+axis, 265)

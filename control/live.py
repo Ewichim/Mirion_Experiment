@@ -5,7 +5,7 @@ Procedure
   1. Validate the plan, period and profile limits. Write config.json, plan.csv.
   2. Capture detector readings (detector.csv) and require a fresh one.
   3. Optionally start the Mirion Data Logger's own session files.
-  4. Connect BENCH5, home A then B, move B to the first distance, A to park.
+  4. Connect BENCH6, measure A then B, move B to the first distance, A to park.
   5. Each trial: reposition outside scoring windows, start the profile at its
      scheduled time (the board times park → dwell → hold → park), record the
      board-timed edges.
@@ -30,7 +30,7 @@ import serial
 from profiles import (A_POSITION_SPEED, B_RUN_SPEED, COMMAND_OVERHEAD, PROFILE_MAX_ACCEL,
                       PROFILE_MAX_SPEED, check_profile_limits, live_minimum_period,
                       WINDOW_GUARD, sweep_schedule)
-from rails import Rails, wall
+from rails import Rails, nearest, wall
 from telemetry import Mirion, inspect_row, timestamp, utc
 from trial_exports import FIELDS as SUMMARY, TrialExports, window_samples
 
@@ -41,7 +41,7 @@ LATE = 30      # s to wait for the reading that closes a window
 GAP = 10       # s between readings inside a window before it is flagged
 TIMING = .05   # s of edge deviation from the model before it is flagged
 REHOME_INTERVAL = 10
-HOME_APPROACH_MM = 20  # finish the approach with BENCH5 SEEK and slow RELATCH
+
 @dataclass(frozen=True)
 class LiveConfig:
     name: str
@@ -360,13 +360,9 @@ class LiveSession:
                 self.event("Mirion Data Logger session " + ("started" if owned else "already running · left as is"))
             self.rails = Rails(cfg.port, self.folder/"rails.log", self.abort, self.factory)
             self.rails.open()
-            self.event(f"BENCH5 connected on {cfg.port}")
-            for axis in "AB":
-                self.checkpoint(stop=True)
-                self.event("Homing "+axis)
-                self.rails.home(axis)
-                self.event(f"{axis} homed at {self.rails.snapshot()[axis]:.3f} mm")
             _, b, _, model = self.schedule[0]
+            self.calibrate(model["park"], b,
+                           ((m["park"], m["center"], pos) for _, pos, _, m in self.schedule))
             self.reposition(b, model["park"])
             self.await_reading(after=utc())
             planned = perf_counter() + COMMAND_OVERHEAD
@@ -466,6 +462,19 @@ class LiveSession:
             moved = True
         return moved
 
+    def calibrate(self, park, first_b, targets):
+        for axis, first in (("A", park), ("B", first_b)):
+            self.checkpoint(stop=True)
+            side = nearest(axis, first)
+            self.event(f"Measuring {axis} between both switches, finishing at {side}")
+            span = self.rails.calibrate(axis, first)
+            self.event(f"{axis} span {span:.3f} mm, homed at {side}",
+                       axis=axis, span_mm=span, home_side=side)
+        self.checkpoint(stop=True)
+        for park, center, b in targets:
+            if max(park, center) > self.rails.spans["A"]-5 or b > self.rails.spans["B"]-5:
+                raise ValueError("Plan exceeds measured rail length with 5 mm margin")
+
     def rehome_between_trials(self, b, park, reason):
         self.checkpoint(stop=True)
         self.rails.move("B", b, B_RUN_SPEED)
@@ -473,12 +482,8 @@ class LiveSession:
         self.event(f"Re-homing A · {reason}", b_mm=b, park_mm=park)
         # Treat approach, home and return as one operation for graceful Stop.
         # The serial driver still handles Abort and faults on every command.
-        position = self.rails.snapshot()["A"]
-        if position is None:
-            raise RuntimeError("A position unknown before re-homing")
-        if position > HOME_APPROACH_MM:
-            self.rails.move("A", HOME_APPROACH_MM, A_POSITION_SPEED)
-        self.rails.home("A")
+        side = self.rails.rehome("A", A_POSITION_SPEED)
+        self.event(f"A referenced at {side}", home_side=side)
         self.rails.move("A", park, A_POSITION_SPEED)
         self.rails.verify("B", b)
         parked = utc()

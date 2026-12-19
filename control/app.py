@@ -103,7 +103,7 @@ class Window(QWidget):
         layout = QVBoxLayout(dashboard)
         self.use_profile = QCheckBox("Use offline profile and B sequence from Profile & references")
         layout.addWidget(self.use_profile)
-        layout.addWidget(QLabel("Live and static exposure drive both rails · Background records without motion"))
+        layout.addWidget(QLabel("Live and static runs first measure both rails end to end · Background records without motion"))
         panels = QHBoxLayout()
         layout.addLayout(panels)
         self.setup = QGroupBox("Session")
@@ -143,7 +143,7 @@ class Window(QWidget):
         self.rehearsal = QCheckBox("Inert rehearsal · no source fitted")
         self.mirion_log = QCheckBox("Also record a Mirion Data Logger session")
         self.mirion_log.setChecked(True)
-        self.rehome_a = QCheckBox(f"Re-home A every {REHOME_INTERVAL} trials or when B changes")
+        self.rehome_a = QCheckBox(f"Re-home A at nearest switch every {REHOME_INTERVAL} trials or when B changes")
         self.rehome_a.setChecked(True)
         self.rehome_a.setToolTip("Pauses between trials for homing and a fresh detector reading. Later trials may start later.")
         self.plan_label = QLabel()
@@ -346,8 +346,8 @@ class Window(QWidget):
         self.connection.setText(["Simulator connected", "Replay loaded" if self.path else "Choose a CSV",
                                  "Checking local backend…"][min(mode, 2)])
         self.status.setText({2: "Read-only • numeric freshness unverified",
-                             LIVE: "Live · the rails move when you press Start",
-                             STATIC: "Static · the rails move when you press Start",
+                             LIVE: "Live · Start sweeps both rails between switches (up to 200 mm/s)",
+                             STATIC: "Static · Start sweeps both rails between switches (up to 200 mm/s)",
                              BACKGROUND: "Background · no rail connection"}.get(mode, "Ready"))
         self.progress.setValue(0)
         self.selection()

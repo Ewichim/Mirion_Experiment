@@ -54,11 +54,8 @@ class Measurement(LiveSession):
                 if model:
                     self.rails = Rails(cfg.port, self.folder/"rails.log", self.abort, self.factory)
                     self.rails.open()
-                    for axis in "AB":
-                        self.checkpoint(stop=True)
-                        self.event("Homing "+axis)
-                        self.rails.home(axis)
-                    self.checkpoint(stop=True)
+                    self.calibrate(model["park"], targets[0],
+                                   ((model["park"], model["center"], b) for b in targets))
                     self.rails.move("A", model["park"], A_POSITION_SPEED)
                 for index, b in enumerate(targets, 1):
                     self.checkpoint(stop=True)
