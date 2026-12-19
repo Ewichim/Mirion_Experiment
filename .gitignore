@@ -1,0 +1,29 @@
+# Python and notebook caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Local settings and recorded experiment sessions
+/control/references.json
+/control/sessions/
+.env
+.env.local
+
+# Generated OpenMC runs, plots, and archived simulation output
+/files/physical_setup/outputs/
+
+# External reference workshop (available from fusion-energy/neutronics-workshop)
+/neutronics-workshop/
+
+# Previous control software export
+/Control_1_10s.zip
+
+# Editor and OS metadata
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
