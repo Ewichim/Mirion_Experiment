@@ -52,6 +52,12 @@ class LiveConfig:
     mirion_logging: bool = True
     rehearsal: bool = False
     rehome_a: bool = False
+    external: bool = False   # detector not connected to the PC (e.g. a logging Ludlum 9DP*)
+
+
+EXTERNAL = "External detector · not connected"
+MANEUVER_FIELDS = ["utc", "local_time", "trial", "action", "axis", "target_mm",
+                   "a_mm", "b_mm", "pulse_ms", "detail"]
 
 
 def rehome_plan(schedule):
@@ -266,6 +272,28 @@ class LiveSession:
             print(json.dumps(record, ensure_ascii=False), file=stream)
         self.notify(message=message)
 
+    def maneuver(self, action, axis="", target=None, at=None, a=None, b=None, pulse_ms="", detail=""):
+        """One row per rail maneuver in maneuvers.csv, for matching an external detector's log."""
+        at = at or utc()
+        state = self.rails.snapshot() if self.rails else None
+        if state:
+            a = state["A"] if a is None else a
+            b = state["B"] if b is None else b
+        path = self.folder/"maneuvers.csv"
+        new = not path.exists()
+        with path.open("a", newline="", encoding="utf-8-sig") as stream:
+            writer = csv.writer(stream)
+            if new:
+                writer.writerow(MANEUVER_FIELDS)
+            mm = lambda v: "" if v is None else f"{v:.3f}"
+            writer.writerow([at.isoformat(), at.astimezone().isoformat(), self.trial or "", action, axis,
+                             mm(target), mm(a), mm(b), pulse_ms, detail])
+
+    def move(self, axis, target, speed, detail=""):
+        self.maneuver("move_start", axis, target, detail=detail)
+        self.rails.move(axis, target, speed)
+        self.maneuver("move_end", axis, target, detail=detail)
+
     def context(self):
         state = self.rails.snapshot() if self.rails else None
         if not state:
@@ -279,7 +307,7 @@ class LiveSession:
     # ---- checks -----------------------------------------------------------
     def validate(self):
         cfg = self.cfg
-        if not cfg.name.strip() or not cfg.detector or not cfg.models:
+        if not cfg.name.strip() or not (cfg.detector or cfg.external) or not cfg.models:
             raise ValueError("Choose a detector and a valid profile plan")
         for model in cfg.models:
             check_profile_limits(model["profile"])
@@ -332,7 +360,15 @@ class LiveSession:
                       firmware_limits=dict(speed_mm_s=PROFILE_MAX_SPEED, accel_mm_s2=PROFILE_MAX_ACCEL),
                       a_position_speed_mm_s=A_POSITION_SPEED, b_run_speed_mm_s=B_RUN_SPEED,
                       clock="All times are host UTC. Board edges are mapped through the lower "
-                            "envelope of serial arrival times. Mirion rx is the backend's arrival time.")
+                            "envelope of serial arrival times. Mirion rx is the backend's arrival time.",
+                      maneuvers="maneuvers.csv: every rail maneuver with host UTC and local time. "
+                                "OUT/DWELL/RETURN/PARK rows are board-timed profile edges; A is at "
+                                "the centerline between DWELL and RETURN.")
+        if cfg.external:
+            config.update(mirion_logging=False,
+                          external_detector="Not connected. No readings or doses are recorded. "
+                          "Match the detector's own log to maneuvers.csv and the summary windows "
+                          "using its clock offset from this PC.")
         (self.folder/"config.json").write_text(json.dumps(config, indent=2), encoding="utf8")
         with (self.folder/"plan.csv").open("x", newline="", encoding="utf-8-sig") as out:
             writer = csv.writer(out)
@@ -350,12 +386,14 @@ class LiveSession:
             self.summary_writer.writeheader()
             self.exports = TrialExports(self.folder, cfg.models[0]["reference"])
             self.event(("Rehearsal" if cfg.rehearsal else "Live session")
-                       + f" · {len(self.schedule)} trials every {cfg.period:g} s")
-            self.detector = Detector(self.detector_api, cfg.detector, self.folder/"detector.csv",
-                                     self.context, self.poll)
-            self.detector.thread.start()
+                       + f" · {len(self.schedule)} trials every {cfg.period:g} s"
+                       + (" · external detector, timestamps only" if cfg.external else ""))
+            if not cfg.external:
+                self.detector = Detector(self.detector_api, cfg.detector, self.folder/"detector.csv",
+                                         self.context, self.poll)
+                self.detector.thread.start()
             self.await_reading()
-            if cfg.mirion_logging:
+            if cfg.mirion_logging and not cfg.external:
                 owned = self.api.logging("start")
                 self.event("Mirion Data Logger session " + ("started" if owned else "already running · left as is"))
             self.rails = Rails(cfg.port, self.folder/"rails.log", self.abort, self.factory)
@@ -421,6 +459,12 @@ class LiveSession:
                     self.exports.finish(self.folder/"summary.csv")
                 except Exception as exc:
                     status += f" • Summary formatting failed: {exc}"
+                if cfg.external:  # no detector samples, so no analysis files
+                    for folder in (self.exports.positions, self.exports.trials, self.exports.folder):
+                        try:
+                            folder.rmdir()
+                        except OSError:
+                            pass
             self.event(status)
         return status
 
@@ -435,6 +479,8 @@ class LiveSession:
                           for axis in "AB")
 
     def await_reading(self, after=None):
+        if self.cfg.external:
+            return  # nothing to wait for; the external detector logs on its own
         deadline = perf_counter() + FRESH
         while True:
             self.checkpoint(stop=True)
@@ -453,12 +499,12 @@ class LiveSession:
         moved = False
         if state["B"] is None or abs(state["B"]-b) > .0225:
             self.event(f"B to {b:.3f} mm")
-            self.rails.move("B", b, B_RUN_SPEED)
+            self.move("B", b, B_RUN_SPEED, "B to next distance")
             moved = True
         if state["A"] is None or abs(state["A"]-park) > .0225:
             self.checkpoint(stop=True)
             self.event(f"A to park {park:.3f} mm")
-            self.rails.move("A", park, A_POSITION_SPEED)
+            self.move("A", park, A_POSITION_SPEED, "A to park")
             moved = True
         return moved
 
@@ -467,7 +513,9 @@ class LiveSession:
             self.checkpoint(stop=True)
             side = nearest(axis, first)
             self.event(f"Measuring {axis} between both switches, finishing at {side}")
+            self.maneuver("calibrate_start", axis, detail=f"switch to switch, finishing at {side}")
             span = self.rails.calibrate(axis, first)
+            self.maneuver("calibrate_end", axis, detail=f"span {span:.3f} mm, homed at {side}")
             self.event(f"{axis} span {span:.3f} mm, homed at {side}",
                        axis=axis, span_mm=span, home_side=side)
         self.checkpoint(stop=True)
@@ -477,14 +525,16 @@ class LiveSession:
 
     def rehome_between_trials(self, b, park, reason):
         self.checkpoint(stop=True)
-        self.rails.move("B", b, B_RUN_SPEED)
+        self.move("B", b, B_RUN_SPEED, "B to next distance")
         self.checkpoint(stop=True)
         self.event(f"Re-homing A · {reason}", b_mm=b, park_mm=park)
         # Treat approach, home and return as one operation for graceful Stop.
         # The serial driver still handles Abort and faults on every command.
+        self.maneuver("rehome_start", "A", detail=reason)
         side = self.rails.rehome("A", A_POSITION_SPEED)
+        self.maneuver("rehome_end", "A", detail=f"referenced at {side}")
         self.event(f"A referenced at {side}", home_side=side)
-        self.rails.move("A", park, A_POSITION_SPEED)
+        self.move("A", park, A_POSITION_SPEED, "A to park")
         self.rails.verify("B", b)
         parked = utc()
         self.checkpoint(stop=True)
@@ -495,6 +545,10 @@ class LiveSession:
         """A graceful Stop finishes the current measurement. Abort interrupts it."""
         end = self.pending[-1][2]
         self.wait_until(self.window_end, stop=False)
+        if self.cfg.external:
+            self.checkpoint()
+            self.resolve(final=True)  # the window has ended on the session clock
+            return
         while self.pending:
             self.checkpoint()
             self.resolve()
@@ -529,6 +583,15 @@ class LiveSession:
         if edges["PARK"] > nominal_end:
             flags.append("motion extended measurement window")
         start, end = times["OUT"], wall(self.window_end, anchor)
+        a_at = dict(OUT=model["park"], DWELL=model["center"], RETURN=model["center"], PARK=model["park"])
+        for edge in ("OUT", "DWELL", "RETURN", "PARK"):
+            self.maneuver(edge, "A", model["center"] if edge in ("OUT", "DWELL") else model["park"],
+                          at=times[edge], a=a_at[edge], pulse_ms=p["pulse_ms"],
+                          detail={"OUT": "A leaves park", "DWELL": "A reaches centerline · exposure hold starts",
+                                  "RETURN": "A leaves centerline · exposure hold ends",
+                                  "PARK": "A back at park"}[edge])
+        self.maneuver("window_start", at=start, pulse_ms=p["pulse_ms"], detail="trial measurement window")
+        self.maneuver("window_end", at=end, pulse_ms=p["pulse_ms"], detail="trial measurement window")
         record = dict(trial=self.trial, study=p["study"], pulse_ms=p["pulse_ms"], repeat=repeat,
                       b_mm=b, b_actual_mm=state["B"],
                       b_distance_from_ref_mm=self.exports.distance(b),
@@ -549,6 +612,20 @@ class LiveSession:
         while self.pending:
             record, start, end = self.pending[0]
             rows = self.detector.latest() if self.detector else []
+            if self.cfg.external:
+                if (utc()-end).total_seconds() < 0 and not final:
+                    return
+                self.pending.pop(0)
+                record = dict(record, flags=" | ".join(record["flags"]))
+                record["status"] = "Flagged" if record["flags"] else "Complete"
+                self.flagged |= bool(record["flags"])
+                self.summary_writer.writerow(record)
+                self.summary.flush()
+                self.written += 1
+                self.progress(f"Trial {record['trial']} {record['status'].lower()} · window "
+                              f"{start.astimezone():%H:%M:%S}–{end.astimezone():%H:%M:%S} local"
+                              + (f" · {record['flags']}" if record["flags"] else ""))
+                continue
             result = reduce(rows, start, end)
             if result is None:
                 late = (utc()-end).total_seconds() > LATE

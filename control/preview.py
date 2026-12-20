@@ -7,7 +7,8 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 from profiles import (B_RUN_SPEED, DEFAULT, LABEL, LIMIT, envelope, live_minimum_period, minimum_period,
-                      plan, position, read, sweep_models, sweep_schedule)
+                      plan, position, read, sweep_models, sweep_schedule,
+                      SWEEP_DEFAULT, pulse_list)
 
 SETTINGS = Path(__file__).with_name("references.json")
 
@@ -114,8 +115,13 @@ class Preview(QWidget):
         self.period.setValue(15)
         self.period.setSuffix(" s")
         self.play = QPushButton("Loop preview")
-        self.sweep = QCheckBox("Preview 1–10 s at each B distance")
-        right.addWidget(self.sweep)
+        self.sweep = QCheckBox("Sweep pulse lengths at each B distance (s)")
+        self.pulses = QLineEdit(SWEEP_DEFAULT)
+        self.pulses.setToolTip("Whole seconds 1–10, comma separated. Each B distance runs every pulse length, shortest first.")
+        sweep_row = QHBoxLayout()
+        sweep_row.addWidget(self.sweep)
+        sweep_row.addWidget(self.pulses,1)
+        right.addLayout(sweep_row)
         playback.addWidget(QLabel("Start interval"))
         playback.addWidget(self.period)
         playback.addWidget(self.play)
@@ -124,6 +130,7 @@ class Preview(QWidget):
         self.play.clicked.connect(self.toggle_play)
         self.period.valueChanged.connect(self.refresh)
         self.sweep.toggled.connect(self.refresh)
+        self.pulses.textChanged.connect(self.refresh)
         right.addWidget(self.message)
         self.profiles = {}
         self.load(DEFAULT)
@@ -244,13 +251,16 @@ class Preview(QWidget):
                 self.park.blockSignals(True)
                 self.park.setValue(m["park"])
                 self.park.blockSignals(False)
-            self.models = sweep_models(self.profiles,m) if self.sweep.isChecked() else [m]
+            self.models = (sweep_models(self.profiles,m,pulse_list(self.pulses.text()))
+                           if self.sweep.isChecked() else [m])
             self.plot.model = self.models[0]
             minimum = minimum_period(max(x["profile"]["cycle_end_us"] for x in self.models)/1e6,m["positions"])
             self.range_label.setText(envelope([m["start"],m["center"],*(x["park"] for x in self.models)],[m["reference"],*m["positions"]])
                                      +f"\nPreview minimum {minimum:.2f} s · Live minimum {live_minimum_period(self.models):.2f} s plus measurement/repositioning pauses")
             if self.sweep.isChecked():
-                self.info.setText(f"1–10 s in order · {m['repeats']} repeats each · {10*len(m['positions'])*m['repeats']} trials")
+                pulses = ", ".join(f"{x['profile']['pulse_ms']//1000}" for x in self.models)
+                self.info.setText(f"{pulses} s in order · {m['repeats']} repeats each · "
+                                  f"{len(self.models)*len(m['positions'])*m['repeats']} trials")
                 self.plot.update()
                 return
             self.info.setText(f"Park {m['park']:.3f} → center {m['center']:.3f} → park  ·  "

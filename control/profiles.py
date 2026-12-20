@@ -80,12 +80,31 @@ def shuttle_period(distance,speed,stops,b_speed=B_RUN_SPEED):
     return minimum_period(2*seconds+1,stops,b_speed)
 
 
-def sweep_models(profiles,model):
+SWEEP_DEFAULT = "1, 2, 3, 4, 7, 10"
+SWEEP_ALL = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
+
+
+def pulse_list(text):
+    """Pulse lengths for a sweep: whole seconds 1–10, comma separated, run shortest first."""
+    values = set()
+    for part in str(text).replace(" ", "").split(","):
+        if not part:
+            continue
+        if not part.isdigit() or not 1 <= int(part) <= 10:
+            raise ValueError("Sweep pulse lengths must be whole seconds from 1 to 10")
+        values.add(int(part))
+    if not values:
+        raise ValueError("Enter at least one sweep pulse length")
+    return sorted(values)
+
+
+def sweep_models(profiles,model,pulses=range(1,11)):
     study = model["profile"]["study"]
-    if len(model["positions"])*model["repeats"]*10>10000:
-        raise ValueError("The full sweep exceeds 10,000 trials")
+    pulses = list(pulses)
+    if len(model["positions"])*model["repeats"]*len(pulses)>10000:
+        raise ValueError("The sweep exceeds 10,000 trials")
     models = []
-    for seconds in range(1,11):
+    for seconds in pulses:
         profile = profiles.get((study,seconds*1000))
         if profile is None:
             raise ValueError("Import the 1–10 second dataset for this sweep")

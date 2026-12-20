@@ -3,6 +3,7 @@ import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from live import EXTERNAL
 from measurement import Measurement, MeasurementConfig
 from profiles import plan
 from test_live import FakeBoard, FakeMirion, quick_profile
@@ -54,6 +55,34 @@ class Measurements(unittest.TestCase):
         self.assertEqual([line.split()[0] for line in self.board.written],
                          ["MAL","MBL","A","B","A","A","B","A","A"])
         self.assertAlmostEqual(self.board.pos["A"], job.cfg.model["park"], delta=.045)
+
+    def test_static_external(self):
+        class NoMirion:
+            def get(self, endpoint):
+                raise AssertionError("Mirion polled")
+        model = plan(quick_profile(), 400, 1, 400, 300, [0, 1], 3)
+        cfg = MeasurementConfig("Ludlum", EXTERNAL, "static", .55, "COM9", model, external=True)
+        job = Measurement(cfg, self.root, api=NoMirion(), factory=lambda *a, **kw: self.board)
+        self.assertTrue(job.execute().startswith("Complete ·"))
+        self.assertFalse((job.folder/"detector.csv").exists())
+        self.assertEqual([line.split()[0] for line in self.board.written],
+                         ["MAL","MBL","A","B","A","A","B","A","A"])
+        summary = self.rows(job.folder/"summary.csv")
+        self.assertEqual([(r["status"], float(r["b_mm"]), r["detector"]) for r in summary],
+                         [("complete", 300, EXTERNAL), ("complete", 301, EXTERNAL)])
+        rows = self.rows(job.folder/"maneuvers.csv")
+        for i, record in enumerate(summary, 1):
+            hold = {r["action"]: r for r in rows if r["trial"] == str(i)}
+            self.assertEqual(hold["hold_start"]["utc"], record["start_utc"])
+            self.assertEqual(hold["hold_end"]["utc"], record["end_utc"])
+            self.assertAlmostEqual(float(hold["hold_start"]["a_mm"]), model["center"], delta=.045)
+            self.assertAlmostEqual(float(hold["hold_end"]["b_mm"]), 299+i, delta=.045)
+        actions = [r["action"] for r in rows]
+        self.assertLess(actions.index("hold_end"), len(actions)-1)
+        self.assertEqual(rows[-1]["detail"], "A to park")
+        with self.assertRaises(ValueError):
+            Measurement(MeasurementConfig("x", EXTERNAL, "background", 1, external=True),
+                        self.root, api=NoMirion()).execute()
 
     def test_interrupt(self):
         for abort in (False, True):

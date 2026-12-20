@@ -21,7 +21,10 @@ import timing
 from results import Results
 
 from experiment import Config, Experiment
-from live import LiveConfig, LiveSession, REHOME_INTERVAL
+from live import EXTERNAL, LiveConfig, LiveSession, REHOME_INTERVAL
+
+EXTERNAL_NOTE = (" · External detector: Mirion not used · start its logging first and check its "
+                 "clock against this PC · rail timestamps go to maneuvers.csv")
 from measurement import Measurement, MeasurementConfig
 from motion import SimulatedMotion
 from profiles import WINDOW_GUARD, live_minimum_period
@@ -138,7 +141,7 @@ class Window(QWidget):
             form.addRow(label, field)
         form.addRow("Repetitions", self.count)
         form.addRow(self.fault)
-        self.port = QLineEdit("COM7")
+        self.port = QLineEdit("COM4")
         self.live_confirm = QCheckBox("Area clear, independent stop at hand, switches checked")
         self.rehearsal = QCheckBox("Inert rehearsal · no source fitted")
         self.mirion_log = QCheckBox("Also record a Mirion Data Logger session")
@@ -146,13 +149,18 @@ class Window(QWidget):
         self.rehome_a = QCheckBox(f"Re-home A at nearest switch every {REHOME_INTERVAL} trials or when B changes")
         self.rehome_a.setChecked(True)
         self.rehome_a.setToolTip("Pauses between trials for homing and a fresh detector reading. Later trials may start later.")
+        self.external = QCheckBox("External detector (e.g. Ludlum 9DP*) · no Mirion · log rail timestamps only")
+        self.external.setToolTip("Runs the rails on the same schedule without the Mirion Data Logger. "
+                                 "Every maneuver is written to maneuvers.csv (UTC and local time) "
+                                 "for matching the detector's own log afterwards.")
         self.plan_label = QLabel()
         self.plan_label.setWordWrap(True)
         form.addRow("Rail port", self.port)
-        for w in (self.live_confirm, self.rehearsal, self.mirion_log, self.rehome_a, self.plan_label):
+        for w in (self.live_confirm, self.rehearsal, self.external, self.mirion_log, self.rehome_a, self.plan_label):
             form.addRow(w)
         self.form = form
         self.live_confirm.toggled.connect(self.selection)
+        self.external.toggled.connect(lambda on: (self.mirion_log.setEnabled(not on), self.selection()))
         data = QGroupBox("Telemetry")
         panels.addWidget(data, 1)
         grid = QGridLayout(data)
@@ -324,7 +332,7 @@ class Window(QWidget):
             self.form.setRowVisible(w, mode < LIVE)
         for key, field in self.minutes.items():
             self.form.setRowVisible(field, mode == key)
-        for w in (self.port, self.live_confirm, self.rehearsal):
+        for w in (self.port, self.live_confirm, self.rehearsal, self.external):
             self.form.setRowVisible(w, mode in (LIVE, STATIC))
         self.form.setRowVisible(self.mirion_log, mode == LIVE)
         self.form.setRowVisible(self.rehome_a, mode == LIVE)
@@ -364,6 +372,8 @@ class Window(QWidget):
     def selection(self):
         mode = self.mode.currentIndex()
         ready = True
+        external = self.external.isChecked() and mode in (LIVE, STATIC)
+        detector_ok = external or self.detector.currentText() in self.live
         if mode == BACKGROUND:
             self.plan_label.setText("Record the selected detector only in background.csv. Check room conditions first.")
             ready = self.detector.currentText() in self.live
@@ -377,8 +387,8 @@ class Window(QWidget):
                 text = (f"A center {m['center']:.3f} mm · park {m['park']:.3f} mm · "
                         f"{n} B positions, once each · {n*self.minutes[STATIC].value():g} min plus motion. "
                         "PC times hold. Loss of connection can leave A at center. Stop parks A. Abort does not.")
-                ready = self.live_confirm.isChecked() and self.detector.currentText() in self.live
-            self.plan_label.setText(text)
+                ready = self.live_confirm.isChecked() and detector_ok
+            self.plan_label.setText(text + (EXTERNAL_NOTE if external else ""))
         if mode == LIVE:
             try:
                 models, minimum, trials = self.live_plan()
@@ -391,12 +401,13 @@ class Window(QWidget):
                     text += " · raise Start interval on Profile & references"
             except ValueError as exc:
                 text, ready = str(exc), False
-            self.plan_label.setText(text)
-            ready = ready and self.live_confirm.isChecked() and self.detector.currentText() in self.live
+            self.plan_label.setText(text + (EXTERNAL_NOTE if external else ""))
+            ready = ready and self.live_confirm.isChecked() and detector_ok
         self.open_record.setEnabled(self.journal is None and self.detector.currentText() in self.live)
         self.mark_record.setEnabled(self.journal is not None)
         self.end_record.setEnabled(self.journal is not None)
-        self.start.setEnabled(not self.job and mode != 2 and ready and bool(self.detector.currentText()))
+        self.start.setEnabled(not self.job and mode != 2 and ready
+                              and (external or bool(self.detector.currentText())))
         self.stop.setEnabled(bool(self.job))
         self.abort.setEnabled(bool(self.job))
         self.escape.setEnabled(bool(self.job))
@@ -433,9 +444,12 @@ class Window(QWidget):
         except ValueError as exc:
             self.status.setText(str(exc))
             return
-        cfg = LiveConfig(self.name.text(), self.detector.currentText(), self.port.text().strip().upper(),
-                         self.preview.period.value(), tuple(models), self.mirion_log.isChecked(),
-                         self.rehearsal.isChecked(), rehome_a=self.rehome_a.isChecked())
+        external = self.external.isChecked()
+        cfg = LiveConfig(self.name.text(), EXTERNAL if external else self.detector.currentText(),
+                         self.port.text().strip().upper(),
+                         self.preview.period.value(), tuple(models),
+                         self.mirion_log.isChecked() and not external,
+                         self.rehearsal.isChecked(), rehome_a=self.rehome_a.isChecked(), external=external)
         self.job = LiveSession(cfg, ROOT, lambda **data: self.queue.put(data))
         self.live_confirm.setChecked(False)
         self.launch()
@@ -472,11 +486,12 @@ class Window(QWidget):
             if self.bench.link or not self.start.isEnabled():
                 return
             static = mode == STATIC
-            cfg = MeasurementConfig(self.name.text(), self.detector.currentText(),
+            external = static and self.external.isChecked()
+            cfg = MeasurementConfig(self.name.text(), EXTERNAL if external else self.detector.currentText(),
                                     "static" if static else "background", self.minutes[mode].value()*60,
                                     self.port.text().strip().upper() if static else "",
                                     self.preview.models[0] if static else None,
-                                    static and self.rehearsal.isChecked())
+                                    static and self.rehearsal.isChecked(), external)
             self.job = Measurement(cfg, ROOT, lambda **data: self.queue.put(data))
             self.live_confirm.setChecked(False)
             self.launch()

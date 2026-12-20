@@ -6,7 +6,7 @@ import json
 import re
 import unittest
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from math import sqrt
 from pathlib import Path
@@ -261,6 +261,64 @@ class Live(unittest.TestCase):
             self.assertIn("T PARK", log)
             config = json.loads((job.folder/"config.json").read_text(encoding="utf8"))
             self.assertEqual(config["trials"], 4)
+
+    def test_maneuvers_logged_with_mirion(self):
+        with TemporaryDirectory() as root:
+            job, _, _ = self.session(root)
+            self.assertEqual(job.execute(), "Complete")
+            rows = self.rows(job.folder/"maneuvers.csv")
+            self.assertEqual([r["trial"] for r in rows if r["action"] == "DWELL"], ["1", "2", "3", "4"])
+
+    def test_external_detector(self):
+        class NoMirion:
+            def get(self, endpoint):
+                raise AssertionError("Mirion polled")
+
+            def logging(self, action):
+                raise AssertionError("Mirion logging")
+        with TemporaryDirectory() as root:
+            model = plan(quick_profile(), 400, 1, 400, 300, [0, 1], 2)
+            boards = []
+
+            def factory(*args, **kw):
+                boards.append(FakeBoard(*args, **kw))
+                return boards[-1]
+            period = live_minimum_period([model])
+            cfg = LiveConfig("Ludlum", live.EXTERNAL, "COM9", period, (model,), external=True)
+            job = LiveSession(cfg, root, api=NoMirion(), factory=factory)
+            self.assertEqual(job.execute(), "Complete",
+                             (job.folder/"events.jsonl").read_text(encoding="utf8"))
+            self.assertFalse((job.folder/"detector.csv").exists())
+            self.assertFalse((job.folder/"analysis").exists())
+            config = json.loads((job.folder/"config.json").read_text(encoding="utf8"))
+            self.assertTrue(config["external"])
+            self.assertFalse(config["mirion_logging"])
+            self.assertEqual(len([w for w in boards[0].written if w.startswith("PA")]), 4)
+            summary = self.rows(job.folder/"summary.csv")
+            self.assertEqual([r["status"] for r in summary], ["Complete"]*4)
+            self.assertEqual([float(r["b_mm"]) for r in summary], [300, 300, 301, 301])
+            self.assertEqual({r["delta_d1"] for r in summary}, {""})
+            starts = [utc().fromisoformat(r["window_start_utc"]) for r in summary]
+            for previous, following in zip(starts, starts[1:]):
+                self.assertGreaterEqual((following-previous).total_seconds(), period-.02)
+            rows = self.rows(job.folder/"maneuvers.csv")
+            actions = [r["action"] for r in rows]
+            self.assertEqual(actions[:4], ["calibrate_start", "calibrate_end"]*2)
+            self.assertEqual([r["axis"] for r in rows[:4]], ["A", "A", "B", "B"])
+            stamps = [utc().fromisoformat(r["utc"]) for r in rows]
+            for r, stamp in zip(rows, stamps):
+                self.assertEqual(datetime.fromisoformat(r["local_time"]), stamp)
+            for trial, record in enumerate(summary, 1):
+                edges = {r["action"]: r for r in rows if r["trial"] == str(trial)}
+                self.assertEqual(edges["OUT"]["utc"], record["window_start_utc"])
+                self.assertEqual(edges["window_end"]["utc"], record["window_end_utc"])
+                times = [utc().fromisoformat(edges[e]["utc"]) for e in ("OUT", "DWELL", "RETURN", "PARK")]
+                self.assertEqual(times, sorted(times))
+                self.assertEqual(float(edges["DWELL"]["a_mm"]), model["center"])
+                self.assertEqual(float(edges["PARK"]["a_mm"]), model["park"])
+                self.assertEqual(edges["DWELL"]["pulse_ms"], "100")
+            moves = [r for r in rows if r["action"] in ("move_start", "move_end")]
+            self.assertIn(("B", "301.000"), {(r["axis"], r["target_mm"]) for r in moves})
 
     def test_rehome_schedule(self):
         def homes(positions):

@@ -126,7 +126,7 @@ def main():
     parser.add_argument("--start",type=float)
     parser.add_argument("--turn",type=float)
     parser.add_argument("--speed",type=int,default=10,help="A shuttle speed, 5–200 mm/s")
-    parser.add_argument("--port",default="COM7")
+    parser.add_argument("--port",default="COM4")
     args = parser.parse_args()
     try:
         path = ROOT/"references.json"

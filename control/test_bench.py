@@ -11,7 +11,7 @@ from unittest.mock import patch, MagicMock
 import app
 import interval
 from experiment import Experiment, Config
-from profiles import DEFAULT, read, plan, position, timeline, minimum_period
+from profiles import DEFAULT, SWEEP_ALL, read, plan, position, timeline, minimum_period
 
 
 class Commissioning(unittest.TestCase):
@@ -27,6 +27,7 @@ class Commissioning(unittest.TestCase):
             win.timer.stop()
             win.preview.center.setValue(450)
             win.preview.auto.setChecked(True)
+            win.preview.pulses.setText(SWEEP_ALL)
             win.preview.sweep.setChecked(True)
             win.mode.setCurrentIndex(2)
             win.next_poll = float("inf")
@@ -173,6 +174,7 @@ class Commissioning(unittest.TestCase):
         preview.reverse_b.setChecked(False)
         preview.offsets.setText("0,10")
         preview.repeat.setValue(2)
+        preview.pulses.setText(SWEEP_ALL)
         preview.sweep.click()
         preview.play.click()
         self.assertEqual(len(preview.schedule),40)
@@ -180,6 +182,32 @@ class Commissioning(unittest.TestCase):
         self.assertEqual(preview.schedule[20][1:3],(310,1))
         self.assertEqual(preview.schedule[20][3]["profile"]["pulse_ms"],1000)
         preview.stop_playback()
+
+    def test_sweep_selected_pulses(self):
+        preview = app.Preview()
+        preview.auto.setChecked(True)
+        preview.center.setValue(450)
+        preview.ref.setValue(300)
+        preview.reverse_b.setChecked(False)
+        preview.offsets.setText("0,10")
+        preview.repeat.setValue(2)
+        preview.sweep.click()
+        self.assertEqual(preview.pulses.text(),"1, 2, 3, 4, 7, 10")
+        self.assertEqual([m["profile"]["pulse_ms"] for m in preview.models],
+                         [1000,2000,3000,4000,7000,10000])
+        self.assertIn("24 trials",preview.info.text())
+        preview.play.click()
+        self.assertEqual(len(preview.schedule),24)
+        self.assertEqual(preview.schedule[11][3]["profile"]["pulse_ms"],10000)
+        self.assertEqual(preview.schedule[12][1:3],(310,1))
+        self.assertEqual(preview.schedule[12][3]["profile"]["pulse_ms"],1000)
+        preview.stop_playback()
+        preview.pulses.setText("10, 2,2")
+        self.assertEqual([m["profile"]["pulse_ms"] for m in preview.models],[2000,10000])
+        for bad in ("", "0", "11", "1.5", "a"):
+            preview.pulses.setText(bad)
+            self.assertEqual(preview.models,[])
+            self.assertIn("Preview unavailable",preview.info.text())
 
     def test_manual_speeds(self):
         b = app.Bench(Path("."),app.Preview())

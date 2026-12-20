@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict, dataclass
 from time import perf_counter
 
-from live import Cancelled, Detector, GAP, KEYS, LiveSession, reduce
+from live import Cancelled, Detector, EXTERNAL, GAP, KEYS, LiveSession, reduce
 from profiles import A_POSITION_SPEED, B_RUN_SPEED, bounded
 from rails import Rails
 from telemetry import utc
@@ -20,6 +20,7 @@ class MeasurementConfig:
     port: str = ""
     model: dict = None
     rehearsal: bool = False
+    external: bool = False   # detector not connected to the PC; static runs only
 
 
 FIELDS = ["file", "status", "detector", "a_mm", "b_mm", "start_utc", "end_utc", "readings",
@@ -30,8 +31,10 @@ FIELDS = ["file", "status", "detector", "a_mm", "b_mm", "start_utc", "end_utc", 
 class Measurement(LiveSession):
     def execute(self):
         cfg, model = self.cfg, self.cfg.model
-        if not cfg.detector or not 0 < cfg.seconds <= 86400:
+        if not (cfg.detector or cfg.external) or not 0 < cfg.seconds <= 86400:
             raise ValueError("Choose a detector and duration up to 24 hours")
+        if cfg.external and cfg.kind != "static":
+            raise ValueError("An external detector needs a static run: a background run has no motion to log")
         if cfg.kind == "static" and model and model["positions"]:
             bounded("A", model["center"])
             bounded("A", model["park"])
@@ -41,44 +44,57 @@ class Measurement(LiveSession):
         else:
             raise ValueError("Invalid measurement plan")
         self.folder.mkdir(parents=True)
-        (self.folder/"config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf8")
+        config = asdict(cfg)
+        config["maneuvers"] = ("maneuvers.csv: every rail maneuver with host UTC and local time. "
+                               "A is at the centerline from hold_start to hold_end.")
+        if cfg.external:
+            config["external_detector"] = ("Not connected. No readings or doses are recorded. Match the "
+                                           "detector's own log to maneuvers.csv and the summary hold "
+                                           "times using its clock offset from this PC.")
+        (self.folder/"config.json").write_text(json.dumps(config, indent=2), encoding="utf8")
         with (self.folder/"summary.csv").open("x", newline="", encoding="utf-8-sig") as stream:
             writer = csv.DictWriter(stream, FIELDS)
             writer.writeheader()
-            self.detector = Detector(self.detector_api, cfg.detector, self.folder/"detector.csv",
-                                     self.context, self.poll)
-            self.detector.raw_rows = []
-            self.detector.thread.start()
+            if not cfg.external:
+                self.detector = Detector(self.detector_api, cfg.detector, self.folder/"detector.csv",
+                                         self.context, self.poll)
+                self.detector.raw_rows = []
+                self.detector.thread.start()
             try:
+                if cfg.external:
+                    self.event(f"Static run · {len(targets)} positions · external detector, timestamps only")
                 self.await_reading()
                 if model:
                     self.rails = Rails(cfg.port, self.folder/"rails.log", self.abort, self.factory)
                     self.rails.open()
                     self.calibrate(model["park"], targets[0],
                                    ((model["park"], model["center"], b) for b in targets))
-                    self.rails.move("A", model["park"], A_POSITION_SPEED)
+                    self.move("A", model["park"], A_POSITION_SPEED, "A to park")
                 for index, b in enumerate(targets, 1):
                     self.checkpoint(stop=True)
                     if model:
                         self.event(f"Position {index}: B to {b:.3f} mm with A parked")
                         self.rails.verify("A", model["park"])
-                        self.rails.move("B", b, B_RUN_SPEED)
+                        self.move("B", b, B_RUN_SPEED, f"B to position {index}")
                         self.await_reading()
                         self.checkpoint(stop=True)
-                        self.rails.move("A", model["center"], A_POSITION_SPEED)
+                        self.move("A", model["center"], A_POSITION_SPEED, "A to centerline")
                     start = utc()
                     self.trial = index
+                    self.maneuver("hold_start", at=start, detail=f"position {index} exposure starts")
                     complete = False
                     try:
                         self.hold(index, len(targets), b)
                         complete = True
                     finally:
                         end = utc()
+                        self.maneuver("hold_end", at=end, detail=f"position {index} exposure "
+                                      + ("ends" if complete else "interrupted"))
                         self.trial = None
                         try:
                             if model and not self.abort.is_set():
                                 self.verify_stationary(b)
-                                self.rails.move("A", model["park"], A_POSITION_SPEED)
+                                self.move("A", model["park"], A_POSITION_SPEED, "A to park")
                         finally:
                             self.export(writer, index, b, start, end, complete)
                             stream.flush()
@@ -91,7 +107,8 @@ class Measurement(LiveSession):
             finally:
                 if self.rails:
                     self.rails.close()
-                self.detector.close()
+                if self.detector:
+                    self.detector.close()
             if self.abort.is_set():
                 status = "Aborted" + (" · verify rail positions, no automatic return" if model else "")
             elif self.rails:
@@ -133,6 +150,13 @@ class Measurement(LiveSession):
             self.stop.wait(min(.1, seconds-elapsed))
 
     def export(self, writer, index, b, start, end, complete):
+        if self.cfg.external:
+            writer.writerow(dict(status="complete" if complete else "partial", detector=EXTERNAL,
+                                 a_mm=self.cfg.model["center"], b_mm=b,
+                                 start_utc=start.isoformat(), end_utc=end.isoformat()))
+            self.event(f"Position {index} · hold {start.astimezone():%H:%M:%S}–"
+                       f"{end.astimezone():%H:%M:%S} local")
+            return
         # Exclude transit and pre-session readings, including late snapshots.
         with self.detector.lock:
             samples = [(sample, raw) for sample, raw in zip(self.detector.rows, self.detector.raw_rows)

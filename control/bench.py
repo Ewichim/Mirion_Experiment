@@ -35,7 +35,7 @@ class Bench(QWidget):
         layout.addWidget(self.confirm)
         bar = QHBoxLayout()
         layout.addLayout(bar)
-        self.port = QLineEdit("COM7")
+        self.port = QLineEdit("COM4")
         self.connect = QPushButton("Connect")
         self.connect.clicked.connect(self.toggle)
         self.abort = QPushButton("Abort · Esc")
