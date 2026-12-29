@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 from profiles import (B_RUN_SPEED, DEFAULT, LABEL, LIMIT, envelope, live_minimum_period, minimum_period,
                       plan, position, read, sweep_models, sweep_schedule,
-                      SWEEP_DEFAULT, pulse_list)
+                      SWEEP_DEFAULT, pulse_plan, sweep_trials)
 
 SETTINGS = Path(__file__).with_name("references.json")
 
@@ -117,7 +117,9 @@ class Preview(QWidget):
         self.play = QPushButton("Loop preview")
         self.sweep = QCheckBox("Sweep pulse lengths at each B distance (s)")
         self.pulses = QLineEdit(SWEEP_DEFAULT)
-        self.pulses.setToolTip("Whole seconds 1–10, comma separated. Each B distance runs every pulse length, shortest first.")
+        self.pulses.setToolTip("Whole seconds 1–10, comma separated. Each B distance runs every pulse length, shortest first.\n"
+                               "Add xN for a different number of repeats, e.g. 1x12, 2x10, 3x8, 4, 7x5, 10x5.\n"
+                               "A length without xN uses Trials per position. Repeats are saved in config.json and plan.csv.")
         sweep_row = QHBoxLayout()
         sweep_row.addWidget(self.sweep)
         sweep_row.addWidget(self.pulses,1)
@@ -251,16 +253,21 @@ class Preview(QWidget):
                 self.park.blockSignals(True)
                 self.park.setValue(m["park"])
                 self.park.blockSignals(False)
-            self.models = (sweep_models(self.profiles,m,pulse_list(self.pulses.text()))
+            self.models = (sweep_models(self.profiles,m,pulse_plan(self.pulses.text(),m["repeats"]))
                            if self.sweep.isChecked() else [m])
             self.plot.model = self.models[0]
             minimum = minimum_period(max(x["profile"]["cycle_end_us"] for x in self.models)/1e6,m["positions"])
             self.range_label.setText(envelope([m["start"],m["center"],*(x["park"] for x in self.models)],[m["reference"],*m["positions"]])
                                      +f"\nPreview minimum {minimum:.2f} s · Live minimum {live_minimum_period(self.models):.2f} s plus measurement/repositioning pauses")
             if self.sweep.isChecked():
-                pulses = ", ".join(f"{x['profile']['pulse_ms']//1000}" for x in self.models)
-                self.info.setText(f"{pulses} s in order · {m['repeats']} repeats each · "
-                                  f"{len(self.models)*len(m['positions'])*m['repeats']} trials")
+                counts = {x["repeats"] for x in self.models}
+                if len(counts) == 1:
+                    pulses = ", ".join(f"{x['profile']['pulse_ms']//1000}" for x in self.models)
+                    text = f"{pulses} s in order · {counts.pop()} repeats each"
+                else:
+                    text = ", ".join(f"{x['profile']['pulse_ms']//1000} s ×{x['repeats']}" for x in self.models)
+                    text += " in order · repeats per B distance"
+                self.info.setText(f"{text} · {sweep_trials(self.models)} trials")
                 self.plot.update()
                 return
             self.info.setText(f"Park {m['park']:.3f} → center {m['center']:.3f} → park  ·  "

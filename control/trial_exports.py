@@ -5,7 +5,7 @@ from decimal import Decimal
 
 CHANNEL2_FIELDS = ["start_d2", "end_d2", "delta_d2", "integrated_d2", "unit2"]
 DOSE_FIELDS = ["start_d1", "end_d1", "delta_d1", "integrated_d1", "unit1", *CHANNEL2_FIELDS]
-FIELDS = ["trial", "status", "study", "pulse_ms", "repeat", "b_distance_from_ref_mm",
+FIELDS = ["trial", "status", "study", "pulse_ms", "repeat", "planned_repeats", "b_distance_from_ref_mm",
           "b_mm", "b_actual_mm", "window_start_utc", "window_end_utc",
           "baseline_rx", "end_rx", "effective_window_s", "readings", *DOSE_FIELDS, "flags"]
 SAMPLE_FIELDS = ["rx_utc", "seconds_from_window_start", "sample_role",

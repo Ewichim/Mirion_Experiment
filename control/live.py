@@ -350,6 +350,9 @@ class LiveSession:
         self.folder.mkdir(parents=True)
         config = asdict(cfg)
         config.update(minimum_period_s=minimum, trials=len(self.schedule),
+                      repeats_by_pulse_ms={str(m["profile"]["pulse_ms"]): m["repeats"] for m in cfg.models},
+                      repeats="repeats_by_pulse_ms: trials of each pulse length at every B distance. "
+                              "plan.csv lists each trial with its repeat number and planned repeats.",
                       measurement_window="Starts at actual A OUT. Nominal duration is period minus "
                       "window_guard_s. A late return extends the window. Wait for the closing "
                       "detector sample and the guard before any subsequent motion, then reposition "
@@ -373,11 +376,11 @@ class LiveSession:
         with (self.folder/"plan.csv").open("x", newline="", encoding="utf-8-sig") as out:
             writer = csv.writer(out)
             writer.writerow(["trial", "planned_start_s", "study", "pulse_ms", "b_mm", "repeat",
-                             "a_park_mm", "a_center_mm", "rehome_a_before"])
+                             "a_park_mm", "a_center_mm", "rehome_a_before", "planned_repeats"])
             for number, (start, b, repeat, m) in enumerate(self.schedule, 1):
                 p = m["profile"]
                 writer.writerow([number, start, p["study"], p["pulse_ms"], b, repeat,
-                                 m["park"], m["center"], homes.get(number-1, "")])
+                                 m["park"], m["center"], homes.get(number-1, ""), m["repeats"]])
         status = "Complete"
         owned = False
         try:
@@ -563,7 +566,7 @@ class LiveSession:
         self.trial = index+1
         self.notify(milestone=index, starts_in=planned-perf_counter(), b_mm=b, repeat=repeat)
         self.progress(f"Trial {self.trial}/{len(self.schedule)} · {p['study']} {p['pulse_ms']/1000:g} s · "
-                      f"B {b:.3f} mm · repeat {repeat} · starts {wall(planned):%H:%M:%S} UTC")
+                      f"B {b:.3f} mm · repeat {repeat}/{model['repeats']} · starts {wall(planned):%H:%M:%S} UTC")
         self.wait_until(planned)
         speed = ceil(p["peak_speed_mm_s"]) + 1  # a ceiling above the peak keeps the profile triangular
         edges = self.rails.profile("A", model["center"], model["park"], min(speed, PROFILE_MAX_SPEED),
@@ -593,7 +596,7 @@ class LiveSession:
         self.maneuver("window_start", at=start, pulse_ms=p["pulse_ms"], detail="trial measurement window")
         self.maneuver("window_end", at=end, pulse_ms=p["pulse_ms"], detail="trial measurement window")
         record = dict(trial=self.trial, study=p["study"], pulse_ms=p["pulse_ms"], repeat=repeat,
-                      b_mm=b, b_actual_mm=state["B"],
+                      planned_repeats=model["repeats"], b_mm=b, b_actual_mm=state["B"],
                       b_distance_from_ref_mm=self.exports.distance(b),
                       window_start_utc=start.isoformat(), window_end_utc=end.isoformat(),
                       flags=flags)

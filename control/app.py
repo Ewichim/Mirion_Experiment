@@ -341,6 +341,7 @@ class Window(QWidget):
                               BACKGROUND: "End recording and save partial data"}.get(mode,
                               "Live: finish the current trial and leave A at park"))
         self.live_confirm.setChecked(False)
+        self.external.setChecked(False)  # per-run choice: never carried across modes or presets
         self.detector.clear()
         self.live.clear()
         self.next_poll = 0
@@ -366,7 +367,7 @@ class Window(QWidget):
         if not models:
             raise ValueError("Check the profile on Profile & references")
         minimum = live_minimum_period(models)
-        trials = len(models)*len(models[0]["positions"])*models[0]["repeats"]
+        trials = sum(len(m["positions"])*m["repeats"] for m in models)
         return models, minimum, trials
 
     def selection(self):

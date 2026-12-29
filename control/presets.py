@@ -14,7 +14,7 @@ def controls(window):
     p = window.preview
     return dict(**p.fields, reverse=p.reverse, reverse_b=p.reverse_b, auto=p.auto,
                 distances=p.offsets, repeats=p.repeat, sweep=p.sweep, pulses=p.pulses, period=p.period,
-                name=window.name, port=window.port, rehearsal=window.rehearsal, external=window.external,
+                name=window.name, port=window.port, rehearsal=window.rehearsal,
                 rehome=window.rehome_a, logging=window.mirion_log, profile=window.use_profile,
                 exposure=window.duration, count=window.count, fault=window.fault,
                 static_minutes=window.minutes[4], background_minutes=window.minutes[5])
@@ -47,7 +47,7 @@ def load(window, path):
     settings = data["settings"]
     # Configurations saved before pulse selection always swept 1–10 s.
     settings.setdefault("pulses", SWEEP_ALL)
-    settings.setdefault("external", False)
+    # External detector is a per-run choice: older presets may hold "external"; it is ignored.
     pulse_list(settings["pulses"])
     mode = window.mode.findText(data["mode"])
     if data["version"] != 1 or mode < 0 or not isinstance(data["detector"], str):

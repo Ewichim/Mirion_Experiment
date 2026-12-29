@@ -262,6 +262,25 @@ class Live(unittest.TestCase):
             config = json.loads((job.folder/"config.json").read_text(encoding="utf8"))
             self.assertEqual(config["trials"], 4)
 
+    def test_repeats_per_pulse_recorded(self):
+        with TemporaryDirectory() as root:
+            base = plan(quick_profile(), 400, 1, 400, 300, [0, 1], 2)
+            models = (dict(base, repeats=2), dict(base, profile=dict(quick_profile(), pulse_ms=200), repeats=1))
+            period = live_minimum_period(list(models))
+            job = LiveSession(LiveConfig("Test", "202599 / fake", "COM9", period, models), root,
+                              api=FakeMirion(), factory=lambda *a, **k: FakeBoard(*a, **k))
+            job.poll = .05
+            self.assertEqual(job.execute(), "Complete", (job.folder/"events.jsonl").read_text(encoding="utf8"))
+            config = json.loads((job.folder/"config.json").read_text(encoding="utf8"))
+            self.assertEqual(config["trials"], 6)
+            self.assertEqual(config["repeats_by_pulse_ms"], {"100": 2, "200": 1})
+            expected = [("100", "1", "2"), ("100", "2", "2"), ("200", "1", "1")]*2
+            self.assertEqual([(r["pulse_ms"], r["repeat"], r["planned_repeats"])
+                              for r in self.rows(job.folder/"plan.csv")], expected)
+            for path in (job.folder/"summary.csv", job.folder/"analysis"/"all_trials.csv"):
+                self.assertEqual([(r["pulse_ms"], r["repeat"], r["planned_repeats"]) for r in self.rows(path)],
+                                 expected)
+
     def test_maneuvers_logged_with_mirion(self):
         with TemporaryDirectory() as root:
             job, _, _ = self.session(root)

@@ -51,6 +51,28 @@ class Commissioning(unittest.TestCase):
             self.assertEqual(records[2]["snapshot"]["sn"],"SIM-01")
             self.assertEqual(len((folder/"plan.csv").read_text().splitlines()),11)
 
+    def test_external_not_carried(self):
+        import presets
+        with TemporaryDirectory() as root, patch.object(app,"ROOT",Path(root)), patch("bench.serial.Serial"):
+            win = app.Window()
+            win.timer.stop()
+            win.next_poll = float("inf")
+            win.mode.setCurrentIndex(app.STATIC)
+            win.external.setChecked(True)
+            path = Path(root)/"preset.json"
+            presets.save(win, path)
+            self.assertNotIn("external", json.loads(path.read_text(encoding="utf8"))["settings"])
+            win.mode.setCurrentIndex(2)
+            self.assertFalse(win.external.isChecked())
+            win.mode.setCurrentIndex(app.STATIC)
+            win.external.setChecked(True)
+            data = json.loads(path.read_text(encoding="utf8"))
+            data["settings"]["external"] = True   # preset saved by the earlier version
+            path.write_text(json.dumps(data), encoding="utf8")
+            presets.load(win, path)
+            self.assertFalse(win.external.isChecked())
+            win.close()
+
     def test_journal_complete(self):
         from journal import Journal
         with TemporaryDirectory() as root:
@@ -208,6 +230,33 @@ class Commissioning(unittest.TestCase):
             preview.pulses.setText(bad)
             self.assertEqual(preview.models,[])
             self.assertIn("Preview unavailable",preview.info.text())
+
+    def test_sweep_repeats_per_pulse(self):
+        from profiles import pulse_plan, sweep_schedule
+        self.assertEqual(pulse_plan("10x2, 1x5, 3", 4), [(1,5),(3,4),(10,2)])
+        self.assertEqual(pulse_plan("2X3, 2x3"), [(2,3)])
+        for bad in ("1x0", "1x", "1x1001", "2x3, 2x4", "x3", "11x2"):
+            with self.assertRaises(ValueError):
+                pulse_plan(bad, 4)
+        preview = app.Preview()
+        preview.auto.setChecked(True)
+        preview.center.setValue(450)
+        preview.ref.setValue(300)
+        preview.reverse_b.setChecked(False)
+        preview.offsets.setText("0,10")
+        preview.repeat.setValue(2)
+        preview.sweep.click()
+        preview.pulses.setText("1x3, 2, 4x1")
+        self.assertEqual([(m["profile"]["pulse_ms"], m["repeats"]) for m in preview.models],
+                         [(1000,3),(2000,2),(4000,1)])
+        self.assertIn("1 s ×3, 2 s ×2, 4 s ×1", preview.info.text())
+        self.assertIn("12 trials", preview.info.text())
+        schedule = sweep_schedule(preview.models, 30)
+        self.assertEqual([(s[1], s[2], s[3]["profile"]["pulse_ms"]) for s in schedule[:7]],
+                         [(300,1,1000),(300,2,1000),(300,3,1000),(300,1,2000),(300,2,2000),(300,1,4000),(310,1,1000)])
+        self.assertEqual(len(schedule), 12)
+        preview.pulses.setText("1x3, 1x4")
+        self.assertEqual(preview.models, [])
 
     def test_manual_speeds(self):
         b = app.Bench(Path("."),app.Preview())

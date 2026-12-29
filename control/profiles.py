@@ -84,33 +84,54 @@ SWEEP_DEFAULT = "1, 2, 3, 4, 7, 10"
 SWEEP_ALL = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"
 
 
-def pulse_list(text):
-    """Pulse lengths for a sweep: whole seconds 1–10, comma separated, run shortest first."""
-    values = set()
-    for part in str(text).replace(" ", "").split(","):
+def pulse_plan(text, repeats=None):
+    """Sweep pulses as [(seconds, repeats)], shortest first.
+
+    Comma separated whole seconds 1–10. "7x4" runs the 7 s pulse 4 times at each
+    B distance; a bare "7" uses `repeats` (Trials per position), or None if not given."""
+    values = {}
+    for part in str(text).replace(" ", "").lower().split(","):
         if not part:
             continue
-        if not part.isdigit() or not 1 <= int(part) <= 10:
+        seconds, _, count = part.partition("x")
+        if not seconds.isdigit() or not 1 <= int(seconds) <= 10:
             raise ValueError("Sweep pulse lengths must be whole seconds from 1 to 10")
-        values.add(int(part))
+        if _ and (not count.isdigit() or not 1 <= int(count) <= 1000):
+            raise ValueError(f"Repeats in '{part}' must be a whole number from 1 to 1000")
+        n = int(count) if _ else repeats
+        if values.get(int(seconds), n) != n:
+            raise ValueError(f"{seconds} s is listed twice with different repeats")
+        values[int(seconds)] = n
     if not values:
         raise ValueError("Enter at least one sweep pulse length")
-    return sorted(values)
+    return sorted(values.items())
+
+
+def pulse_list(text):
+    """Pulse lengths for a sweep, shortest first (repeats ignored)."""
+    return [seconds for seconds, _ in pulse_plan(text)]
 
 
 def sweep_models(profiles,model,pulses=range(1,11)):
+    """One model per pulse. `pulses` holds seconds, or (seconds, repeats) pairs from
+    pulse_plan; a bare length or None repeats uses the model's own repeats."""
     study = model["profile"]["study"]
-    pulses = list(pulses)
-    if len(model["positions"])*model["repeats"]*len(pulses)>10000:
+    pulses = [p if isinstance(p, tuple) else (p, None) for p in pulses]
+    pulses = [(s, n or model["repeats"]) for s, n in pulses]
+    if len(model["positions"])*sum(n for _, n in pulses)>10000:
         raise ValueError("The sweep exceeds 10,000 trials")
     models = []
-    for seconds in pulses:
+    for seconds, repeats in pulses:
         profile = profiles.get((study,seconds*1000))
         if profile is None:
             raise ValueError("Import the 1–10 second dataset for this sweep")
         park = model["center"]+model["sign"]*(profile["park_y_mm"]-profile["dwell_y_mm"])
-        models.append(dict(model,profile=profile,park=bounded("A",park)))
+        models.append(dict(model,profile=profile,park=bounded("A",park),repeats=repeats))
     return models
+
+
+def sweep_trials(models):
+    return sum(len(m["positions"])*m["repeats"] for m in models)
 
 
 def sweep_schedule(models, period, minimum=None):
@@ -123,7 +144,7 @@ def sweep_schedule(models, period, minimum=None):
     schedule = []
     for target in first["positions"]:
         for model in models:
-            for trial in range(1,first["repeats"]+1):
+            for trial in range(1,model["repeats"]+1):
                 schedule.append((len(schedule)*period,target,trial,model))
     return schedule
 
